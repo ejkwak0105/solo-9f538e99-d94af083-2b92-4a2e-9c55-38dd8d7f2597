@@ -85,6 +85,16 @@ class GatewayCore:
         self._seq = 0
         self.exhausted = False
 
+        # Reset coordination. While a reset task is running (or the last
+        # reset's reconnect failed) admission is paused: new uploads fail
+        # fast with 503 instead of racing the reconnect or triggering a
+        # failover to the standby endpoint.
+        self._reset_task: asyncio.Task | None = None
+        self._reset_broken = False
+        # Optional test seam: extra delay before the reset reconnect, which
+        # keeps admission paused for an observable window. None in production.
+        self.reset_reconnect_delay: float | None = None
+
     # ------------------------------------------------------------ lifecycle
     async def start(self):
         await self._connect_current()
@@ -94,7 +104,13 @@ class GatewayCore:
         conn = H2ClientConnection(
             self, name, host, port, self.endpoint_index,
             is_final_endpoint=(self.endpoint_index == len(self.endpoints) - 1))
-        await conn.connect()
+        try:
+            await conn.connect()
+        except Exception:
+            # Never leave a half-open connection (or its reader task)
+            # registered nowhere.
+            await conn.close()
+            raise
         self.conns.append(conn)
         self.active = conn
         self._active_ready.set()
@@ -103,39 +119,104 @@ class GatewayCore:
         for conn in self.conns:
             await conn.close()
 
+    def _reset_in_progress(self) -> bool:
+        return self._reset_task is not None and not self._reset_task.done()
+
+    @property
+    def admission_paused(self) -> bool:
+        """True while a reset is running, or after a failed reset until the
+        operator's next reset attempt succeeds."""
+        return self._reset_in_progress() or self._reset_broken
+
     async def reset(self):
-        """Drill aid: drop all connections, resolve everything in flight as
-        unknown, forget the ledger/peak, and reconnect to the first endpoint.
+        """Drill reset, safe to call concurrently.
+
+        The first call drives the reset and returns when the reconnect
+        succeeds. Overlapping calls do not start a second reconnect: they
+        get a busy error (HTTP 503 at the API layer) while the single reset
+        is still running, and may retry. A failed reconnect raises as well;
+        the gateway then stays paused until a later reset succeeds.
         """
+        if self._reset_task is not None and not self._reset_task.done():
+            raise RuntimeError("a reset is already in progress")
+        self._reset_task = asyncio.create_task(self._do_reset())
+        task = self._reset_task
+        try:
+            await task
+        finally:
+            if self._reset_task is task:
+                self._reset_task = None
+
+    async def _do_reset(self):
+        # Assume broken until the reconnect actually succeeds: admission
+        # stays paused for the whole reset, and also across a failure.
+        self._reset_broken = True
+
+        # 1. A reset is the only authority while it runs: stop any failover
+        #    so it cannot reconnect to the standby endpoint underneath us.
         if self._failover_task is not None and not self._failover_task.done():
             self._failover_task.cancel()
-        for rec in self._pending_retransmit:
-            self._resolve_unknown(rec, "gateway reset")
-        self._pending_retransmit.clear()
-        for conn in self.conns:
-            for rec in list(conn.streams.values()):
-                self._resolve_unknown(rec, "gateway reset")
-            conn.streams.clear()
-            await conn.close()
-        self.conns.clear()
+            try:
+                await self._failover_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._failover_task = None
+
+        # 2. Detach every stream first so a late receipt cannot resolve a
+        #    record that the reset is about to answer with "unknown".
+        old_conns, self.conns = self.conns, []
         self.active = None
         self._active_ready.clear()
-        self.endpoint_index = 0
-        self.exhausted = False
+        for conn in old_conns:
+            conn.streams.clear()
+        self._pending_retransmit.clear()
+
+        # 3. Every upload without an archival conclusion (quota-waiting,
+        #    staged, in-flight, retransmit-pending) becomes "unknown".
+        for rec in list(self.records.values()):
+            if rec.state not in ("archived", "unknown"):
+                self._resolve_unknown(rec, "gateway reset")
+
+        # 4. Tear down all h2 connections (old and new endpoint alike).
+        for conn in old_conns:
+            await conn.close()
+
+        # 5. Forget the ledger and zero all staging accounting.
         self.records.clear()
         self._seq = 0
         self.staged_bytes = 0
         self.peak_bytes = 0
+        self.endpoint_index = 0
+        self.exhausted = False
         async with self._cond:
             self._cond.notify_all()
-        await self._connect_current()
+
+        # 6. Reconnect exactly once, to the first endpoint. On failure the
+        #    paused/broken state is kept so the operator can retry.
+        if self.reset_reconnect_delay:
+            await asyncio.sleep(self.reset_reconnect_delay)
+        try:
+            await self._connect_current()
+        except Exception as exc:
+            log.warning("reset reconnect failed (%s); gateway stays paused "
+                        "until the next reset succeeds", exc)
+            raise
+        self._reset_broken = False
+        log.info("reset complete: connected to %s, ledger cleared",
+                 self.active.endpoint_name)
 
     # ------------------------------------------------------------- staging
     async def _stage(self, rec: PackageRecord):
         async with self._cond:
             while self.staged_bytes + rec.size > self.cap:
                 # Temporarily insufficient quota: new packages wait here.
+                # A reset resolves the record and notifies us, so a package
+                # still waiting for staging quota is cancelled, never sent.
                 await self._cond.wait()
+                if rec.future.done():
+                    return
+            if rec.future.done():
+                return
             self.staged_bytes += rec.size
             rec.staged = True
             if self.staged_bytes > self.peak_bytes:
@@ -153,6 +234,11 @@ class GatewayCore:
 
     # -------------------------------------------------------------- submit
     async def submit(self, doc_id: str, body: bytes) -> dict:
+        # The gateway stops taking new uploads as soon as a reset starts
+        # (and after a failed reset until the next one succeeds).
+        if self.admission_paused:
+            raise RuntimeError(
+                "gateway is resetting; uploads are temporarily unavailable")
         self._seq += 1
         rec = PackageRecord(
             seq=self._seq, doc_id=doc_id, body=body,
@@ -161,6 +247,9 @@ class GatewayCore:
         self.records[rec.seq] = rec
 
         await self._stage(rec)
+        if rec.future.done():
+            # A reset resolved this package while it waited for quota.
+            return rec.future.result()
         try:
             while True:
                 conn = await self._wait_active()
@@ -187,6 +276,10 @@ class GatewayCore:
 
     async def _wait_active(self) -> H2ClientConnection:
         while True:
+            if self.admission_paused:
+                # Reset owns the connections now: do not trigger failover.
+                raise RuntimeError(
+                    "gateway is resetting; uploads are temporarily unavailable")
             if self.exhausted:
                 raise RuntimeError("no receiver endpoint available")
             conn = self.active
@@ -248,6 +341,10 @@ class GatewayCore:
             rec.future.set_result(self._result(rec))
 
     def on_goaway(self, conn: H2ClientConnection, last_stream_id: int):
+        if self._reset_in_progress():
+            # A reset has detached this connection and owns everything now;
+            # reacting to its shutdown frames would start a stray failover.
+            return
         conn.draining = True
         conn.goaway_last = last_stream_id
         log.info("GOAWAY from %s last_stream_id=%d",
@@ -269,22 +366,33 @@ class GatewayCore:
         if conn is self.active:
             self.active = None
             self._active_ready.clear()
+        # A reset owns reconnection; never fail over while it runs or while
+        # the gateway is paused after a failed reset.
+        if self.admission_paused:
+            return
         if self._pending_retransmit or self.active is None:
             if self._failover_task is None or self._failover_task.done():
                 self._failover_task = asyncio.create_task(self._failover())
 
     def on_disconnect(self, conn: H2ClientConnection):
         conn.closed = True
+        if self._reset_in_progress():
+            # The reset already detached/closed this connection; its reader
+            # task winding down must not start a stray failover.
+            return
         for sid, rec in list(conn.streams.items()):
             # Connection lost and no receipt: archive result is unknown.
             self._resolve_unknown(
                 rec, f"connection to {conn.endpoint_name} lost before receipt")
         conn.streams.clear()
-        if conn is self.active:
+        if conn in self.conns and conn is self.active:
             self.active = None
             self._active_ready.clear()
-            if self._failover_task is None or self._failover_task.done():
-                self._failover_task = asyncio.create_task(self._failover())
+            # A failed reset keeps the gateway paused: it alone owns the
+            # next reconnect, so no failover may be spawned.
+            if not self.admission_paused:
+                if self._failover_task is None or self._failover_task.done():
+                    self._failover_task = asyncio.create_task(self._failover())
 
     # -------------------------------------------------------------- resolve
     def _resolve_unknown(self, rec: PackageRecord, note: str):
@@ -319,6 +427,11 @@ class GatewayCore:
                 "current_bytes": self.staged_bytes,
                 "peak_bytes": self.peak_bytes,
                 "cap_bytes": self.cap,
+            },
+            "reset": {
+                "in_progress": self._reset_in_progress(),
+                "broken": self._reset_broken,
+                "admission_paused": self.admission_paused,
             },
             "active_endpoint": (self.active.endpoint_name
                                 if self.active else None),

@@ -5,13 +5,25 @@
                             binary). Responds when the archive result is
                             known: archived (with endpoint + receipt) or
                             unknown. 413 if the single package is too big.
-  GET  /gateway/stats       staging current/peak/cap, connections, packages
+                            503 while a reset is in progress (or after a
+                            failed reset until the next one succeeds).
+  GET  /gateway/stats       staging current/peak/cap, connections, packages,
+                            reset state (in_progress/broken/admission_paused)
+  POST /gateway/reset       start the next drill round. Pauses admission at
+                            once, resolves every undecided upload as unknown
+                            (quota-waiters are cancelled, never sent), drops
+                            all connections, clears the ledger and zeroes
+                            staging current/peak, then makes exactly one
+                            reconnect to the first endpoint. 200 on success;
+                            503 if the reconnect fails (retry) or if a reset
+                            is already running (only one reconnect is made).
   GET  /gateway/overview    gateway stats + both receivers' archive stats
 
 Run:  python -m gateway.app
 Env:  ENDPOINTS=receiver-old@host:9001,receiver-new@host:9002
       CONTROL_URLS=receiver-old=http://host:19001,...
       STAGING_CAP_BYTES=65536  MAX_DOC_BYTES=8192  PORT=8000
+      RESET_RECONNECT_DELAY_S=<optional test seam, unset in production>
 """
 
 from __future__ import annotations
@@ -67,6 +79,11 @@ def create_app(core: GatewayCore | None = None) -> FastAPI:
         core = GatewayCore(
             endpoints=parse_endpoints(),
             staging_cap_bytes=int(os.environ.get("STAGING_CAP_BYTES", "65536")))
+        delay = os.environ.get("RESET_RECONNECT_DELAY_S")
+        if delay:
+            # Test/observability seam: hold the paused window this long
+            # before the reset reconnects. Unset in normal operation.
+            core.reset_reconnect_delay = float(delay)
     control_urls = parse_control_urls()
 
     @asynccontextmanager
@@ -106,7 +123,13 @@ def create_app(core: GatewayCore | None = None) -> FastAPI:
 
     @app.post("/gateway/reset")
     async def gateway_reset():
-        await core.reset()
+        try:
+            await core.reset()
+        except Exception as exc:
+            # Either a reset is already running (overlapping call), or the
+            # reconnect failed. In both cases admission stays paused and the
+            # operator may call reset again; only one reconnect is ever made.
+            raise HTTPException(503, str(exc))
         return core.stats()
 
     @app.get("/gateway/overview")

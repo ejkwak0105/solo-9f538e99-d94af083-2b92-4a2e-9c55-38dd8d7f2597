@@ -23,7 +23,7 @@ pip install -r requirements.txt
 scripts/run_local.sh
 ```
 
-跑演练（两个阶段：GOAWAY 重发 + 断线报未知，可重复执行）：
+跑演练（三个阶段：GOAWAY 重发 + 断线报未知 + 复位与上传交错，可重复执行）：
 
 ```bash
 python3 scripts/demo_drill.py
@@ -58,8 +58,27 @@ python3 -m unittest discover -s tests -v
 - 旧端**断线**（无 GOAWAY）：无回执的在途请求一律报 **unknown**，不重发
   （无法区分对端是否已处理，避免双写）；后续新包故障转移到新端。
 - **有额度的新包在旧流回执前即可送往新端**（只受暂存额度约束）。
-- 两个端点都耗尽后，`POST /docs` 返回 503；`POST /gateway/reset` 可复位
-  到第一个端点重新演练（在途请求全部判 unknown，账本与峰值清零）。
+- 两个端点都耗尽后，`POST /docs` 返回 503。
+
+## 复位流程（`POST /gateway/reset`，演练开下一轮）
+
+值班员用复位把网关恢复到第一个端点、重开一轮演练。复位是一次有明确
+接单语义的受控切换：
+
+- **复位一开始即暂停接单**：复位进行期间（以及上一次复位重连失败后、
+  下次成功之前），所有新的 `POST /docs` 立即返回 **503**，不会进入暂存
+  排队，也不会触发故障转移或被发往备用端。复位成功后自动恢复接单。
+- **重连失败也返回 503**：到第一个端点的重连失败时，复位请求本身返回
+  503，网关保持暂停（无活动连接），值班员可再次调用复位重试，直到成功。
+- **重叠复位只发起一次重连**：复位进行中到达的复位请求不会再建连接，
+  直接返回 503（busy）；只有第一个复位驱动那唯一一次重连并在成功时返回 200。
+- **在途/排队上传的处置**：复位前尚无归档结论的上传（在途、待重发、
+  暂存额度不足仍在等待的）一律以 **unknown** 结束；仍在等暂存额度的包
+  被取消，永远不会发送。已有 `archived` 结论的上传不受影响。
+- **复位成功后的状态**：只保留**一条到旧端（第一个端点）的 HTTP/2 连接**，
+  上传账本清空，暂存当前字节数与峰值都归零，随后恢复接单。
+- `GET /gateway/stats` 的 `reset` 字段给出 `in_progress` / `broken` /
+  `admission_paused`，复位接口成功时的响应体就是复位后的清零快照。
 
 ## 暂存（为重发保留正文）
 
@@ -94,7 +113,9 @@ GOAWAY 后流号 > last 的流即使到达也**不予归档**（由网关重发�
 ## 环境变量
 
 网关：`ENDPOINTS=name@host:port,...`、`CONTROL_URLS=name=url,...`、
-`STAGING_CAP_BYTES`（默认 65536）、`MAX_DOC_BYTES`（默认 8192）、`PORT`。
+`STAGING_CAP_BYTES`（默认 65536）、`MAX_DOC_BYTES`（默认 8192）、`PORT`、
+`RESET_RECONNECT_DELAY_S`（可选，仅用于观察复位暂停窗口的测试钩子，
+生产不设）。
 
 接收端：`RECEIVER_NAME`、`DATA_PORT`、`CONTROL_PORT`、
 `ARCHIVE_PROCESS_DELAY_MS`。
@@ -109,3 +130,7 @@ GOAWAY 后流号 > last 的流即使到达也**不予归档**（由网关重发�
   > last 的流。
 - 故障转移与暂存账本在 `gateway/core.py`，全部规则集中在
   `on_goaway` / `on_disconnect` / `_release`。
+- 复位状态机也在 `gateway/core.py`：`reset()` / `_do_reset()` 用
+  `_reset_task` + `_reset_broken` 实现「暂停接单 → 取消/判 unknown →
+  关连接 → 清账本与暂存 → 单次重连」，重叠复位靠进行中的任务直接返回
+  busy（503），h2 回调在复位期间短路，避免在复位底下冒出额外故障转移。
